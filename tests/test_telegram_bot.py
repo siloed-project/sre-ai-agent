@@ -8,11 +8,13 @@ from langgraph.types import Command
 
 import app.telegram_bot as telegram_bot
 from app.approvals import ApprovalStore
+from app.history import TokenBudgetExceeded
 from app.telegram_bot import (
     TELEGRAM_MAX_LENGTH,
     extract_answer,
     handle_approval,
     handle_message,
+    handle_new,
     invoke_with_history_recovery,
     parse_allowed_chat_ids,
 )
@@ -305,3 +307,49 @@ async def test_approval_resumes_saved_graph_once(tmp_path):
             user_id=12345,
             decision="approved",
         )
+
+
+async def test_token_budget_message_is_shown_as_is():
+    update, reply_msg = _make_update(12345, "Are any pods unhealthy?")
+    agent = MagicMock()
+    agent.invoke.side_effect = TokenBudgetExceeded("Stopped: too many tokens.")
+    await handle_message(update, MagicMock(), agent, frozenset({12345}))
+    reply_msg.edit_text.assert_called_once_with("Stopped: too many tokens.")
+
+
+async def test_new_deletes_only_this_chats_history():
+    update, _ = _make_update(12345, "/new")
+    agent = MagicMock()
+    await handle_new(update, MagicMock(), agent, frozenset({12345}))
+    agent.checkpointer.delete_thread.assert_called_once_with("12345")
+    update.message.reply_text.assert_called_once()
+
+
+async def test_new_ignores_disallowed_chat():
+    update, _ = _make_update(99999, "/new")
+    agent = MagicMock()
+    await handle_new(update, MagicMock(), agent, frozenset({12345}))
+    agent.checkpointer.delete_thread.assert_not_called()
+    update.message.reply_text.assert_not_called()
+
+
+async def test_new_waits_for_pending_approval(tmp_path):
+    update, _ = _make_update(12345, "/new")
+    store = ApprovalStore(str(tmp_path / "memory.db"))
+    store.create(thread_id="12345", chat_id=12345, user_id=12345, payload={})
+    agent = MagicMock()
+    await handle_new(update, MagicMock(), agent, frozenset({12345}), store)
+    agent.checkpointer.delete_thread.assert_not_called()
+
+
+async def test_new_waits_for_active_invocation():
+    update, _ = _make_update(12345, "/new")
+    agent = MagicMock()
+    active = asyncio.get_running_loop().create_future()
+    telegram_bot._active_invocations["12345"] = active
+    try:
+        await handle_new(update, MagicMock(), agent, frozenset({12345}))
+    finally:
+        telegram_bot._active_invocations.pop("12345", None)
+        active.cancel()
+    agent.checkpointer.delete_thread.assert_not_called()

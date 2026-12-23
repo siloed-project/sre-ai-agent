@@ -1,6 +1,7 @@
 from langchain_anthropic import ChatAnthropic
 from langgraph.prebuilt import create_react_agent
 
+from app.history import limit_history
 from app.prompts import SYSTEM_PROMPT
 from app.tools_k8s import (
     get_deployment,
@@ -29,4 +30,10 @@ TOOLS = [
 
 def build_agent(checkpointer=None):
     llm = ChatAnthropic(model="claude-haiku-5-5")
-    return create_react_agent(llm, TOOLS, prompt=SYSTEM_PROMPT, checkpointer=checkpointer)
+    return create_react_agent(
+        llm,
+        TOOLS,
+        prompt=SYSTEM_PROMPT,
+        pre_model_hook=limit_history,
+        checkpointer=checkpointer,
+    )

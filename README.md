@@ -27,6 +27,8 @@ docker run --rm \
 
 The agent also runs as an interactive Telegram bot, deployed as a systemd service on any Linux VPS. It answers Kubernetes questions sent from an allowlisted chat ID and presents native Approve/Reject buttons before any supported mutation.
 
+Follow-up questions work within a chat: the agent sees your recent questions and its answers, but not the raw cluster data behind them, which it fetches again for each question. Send `/new` to delete the chat's saved history and start fresh. A question that uses more than 200,000 tokens is stopped with a message, so one runaway investigation cannot drain your API credits.
+
 ### Prerequisites
 
 - A Linux VPS with SSH root access
