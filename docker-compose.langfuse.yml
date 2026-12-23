@@ -41,7 +41,10 @@ services:
     restart: always
 
   clickhouse:
-    image: docker.io/clickhouse/clickhouse-server
+    # Pinned: untagged pulls upgraded the database on every deploy. Keep a variant
+    # with a shell and wget (-ubuntu); the default image has neither, and the
+    # healthcheck below needs both.
+    image: docker.io/clickhouse/clickhouse-server:26.12.4.14-ubuntu
     env_file: ${LANGFUSE_ENV_FILE:-.env.langfuse}
     restart: always
     user: "101:101"
