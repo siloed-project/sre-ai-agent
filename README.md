@@ -416,8 +416,13 @@ they contain secrets and must not be committed:
 ```
 
 The CI preflight checks that Docker, Compose, nginx, `cloudflared`, and these
-files exist. The Langfuse systemd service pulls current container images
-before starting them.
+files exist. Langfuse's container images are pinned in
+`docker-compose.langfuse.yml`, and its systemd service downloads only the ones
+that are missing. After restarting, the deploy waits up to five minutes for
+Langfuse to become healthy, then deletes every Docker image that no container
+uses, so don't keep unrelated images on this VM. To upgrade Langfuse or one of
+its databases, change one version at a time so the disk doesn't need room for a
+second copy of everything.
 
 `/etc/sre-agent/cloudflared-kube.env` is optional — see
 [Private kube-apiserver access](#private-kube-apiserver-access-cloudflare-tunnel-optional). If it
