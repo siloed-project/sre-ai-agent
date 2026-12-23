@@ -15,6 +15,8 @@ def setup_logging() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         force=True,
     )
+    # httpx logs full request URLs at INFO, and Telegram's contain the bot token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 class SREAgentCallbackHandler(BaseCallbackHandler):
