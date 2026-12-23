@@ -1,3 +1,5 @@
+import os
+
 from langchain_anthropic import ChatAnthropic
 from langgraph.prebuilt import create_react_agent
 
@@ -29,6 +31,9 @@ TOOLS = [
 
 
 def build_agent(checkpointer=None):
+    # LangFuse's LangChain callback records every model call. The Anthropic SDK's own
+    # spans would reach LangFuse too and double all token counts.
+    os.environ.setdefault("ANTHROPIC_OPEN_TELEMETRY", "false")
     llm = ChatAnthropic(model="claude-haiku-5-5")
     return create_react_agent(
         llm,

@@ -194,7 +194,31 @@ LANGFUSE_HOST=http://localhost:3000
 
 When these vars are set, every agent run emits a trace to LangFuse. When they are absent, tracing is silently skipped and only structured stdout logging is produced.
 
-**Configure model pricing:** In the LangFuse UI go to Settings → Models and add entries for `claude-haiku-4-5-20251001`, `claude-sonnet-4-6`, and `claude-opus-4-7` with their input/output cost per million tokens. LangFuse will then attribute cost to every trace automatically.
+**Configure model pricing:** LangFuse shows a cost of $0 for models it has no price for. Run this once, with the three `LANGFUSE_*` variables above exported, to add `claude-haiku-5-5` ([prices](https://platform.claude.com/docs/en/about-claude/pricing), including the higher rate for prompts over 100,000 tokens):
+
+```bash
+curl -fsS -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" -H "Content-Type: application/json" \
+  "$LANGFUSE_HOST/api/public/models" -d @- <<'JSON'
+{
+  "modelName": "claude-haiku-5-5",
+  "matchPattern": "(?i)^claude-haiku-5-5$",
+  "unit": "TOKENS",
+  "pricingTiers": [
+    {
+      "name": "Standard", "isDefault": true, "priority": 0, "conditions": [],
+      "prices": {"input": 1e-7, "output": 5e-7}
+    },
+    {
+      "name": "Over 100K", "isDefault": false, "priority": 1,
+      "conditions": [{"usageDetailPattern": "^input$", "operator": "gt", "value": 100000, "caseSensitive": false}],
+      "prices": {"input": 5e-7, "output": 2.5e-6}
+    }
+  ]
+}
+JSON
+```
+
+It applies to new traces only. If you turn on prompt caching, add prices for cached tokens as well.
 
 ### Expose the dashboard on a VPS (optional)
 

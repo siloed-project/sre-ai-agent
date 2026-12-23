@@ -47,3 +47,16 @@ def test_build_agent_passes_checkpointer(mock_anthropic_cls, mock_create_react):
 
     _, kwargs = mock_create_react.call_args
     assert kwargs["checkpointer"] is mock_cp
+
+
+@patch("app.graph.create_react_agent")
+def test_build_agent_disables_sdk_tracing(mock_create_react, monkeypatch):
+    """LangFuse already records each call; SDK spans would count tokens twice."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("ANTHROPIC_OPEN_TELEMETRY", raising=False)
+    from app.graph import build_agent
+
+    build_agent()
+
+    llm = mock_create_react.call_args.args[0]
+    assert llm._client.open_telemetry["traces"]["enabled"] is False

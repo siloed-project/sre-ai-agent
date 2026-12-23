@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.observability import SREAgentCallbackHandler, make_callbacks
+from app.observability import SREAgentCallbackHandler, make_callbacks, setup_logging
 
 
 def _make_llm_result(input_tokens: int = 0, output_tokens: int = 0):
@@ -113,3 +113,11 @@ class TestMakeCallbacks:
             callbacks, handler = make_callbacks()
         assert len(callbacks) == 2
         assert isinstance(handler, SREAgentCallbackHandler)
+
+
+def test_setup_logging_hides_httpx_request_urls():
+    """Telegram puts the bot token in the URL, and httpx logs URLs at INFO."""
+    logging.getLogger("httpx").setLevel(logging.NOTSET)  # importing langfuse raises it
+    setup_logging()
+    assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
+    assert logging.getLogger("app").isEnabledFor(logging.INFO)
