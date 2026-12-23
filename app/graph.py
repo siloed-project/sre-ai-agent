@@ -34,7 +34,11 @@ def build_agent(checkpointer=None):
     # LangFuse's LangChain callback records every model call. The Anthropic SDK's own
     # spans would reach LangFuse too and double all token counts.
     os.environ.setdefault("ANTHROPIC_OPEN_TELEMETRY", "false")
-    llm = ChatAnthropic(model="claude-haiku-5-5")
+    # Each call in a question repeats the previous prompt and adds to it, so cache it.
+    llm = ChatAnthropic(
+        model="claude-haiku-5-5",
+        model_kwargs={"cache_control": {"type": "ephemeral"}},
+    )
     return create_react_agent(
         llm,
         TOOLS,

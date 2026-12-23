@@ -14,62 +14,98 @@ except Exception:
     pass  # Will fail at runtime if kubeconfig is unavailable
 
 _MAX_ITEMS = 50  # cap per tool call to stay within LLM context limits
+_MAX_HEALTHY_NAMES = 200
+_MAX_EVENT_OBJECTS = 10
+
+
+def _all_namespaces(namespace: str | None) -> bool:
+    # The model sometimes sends "None" as text. No namespace can have that name, so
+    # querying it would report an empty cluster.
+    return namespace in (None, "", "None")
+
+
+def _is_healthy(pod) -> bool:
+    if pod.status.phase == "Succeeded":
+        return True
+    statuses = pod.status.container_statuses or []
+    return pod.status.phase == "Running" and all(cs.ready for cs in statuses)
+
+
+def _restarts(pod) -> int:
+    return sum(cs.restart_count for cs in (pod.status.container_statuses or []))
+
+
+def _container_state(state) -> dict:
+    """Reduce a container state to its active kind and the fields that are set."""
+    for kind in ("waiting", "terminated", "running"):
+        if detail := getattr(state, kind, None):
+            fields = ("reason", "message", "exit_code", "started_at", "finished_at")
+            values = {f: getattr(detail, f, None) for f in fields}
+            return {kind: {f: str(v) for f, v in values.items() if v is not None}}
+    return {}
 
 
 @tool
 def list_pods(namespace: str | None = None) -> dict:
-    """List all pods with their status, phase, and restart counts.
+    """List pods. `items` details pods that are unhealthy or have restarted, worst first.
+
+    `healthy` lists every other pod by name, grouped by namespace: these are running
+    and ready, or completed, with no restarts. Use get_pod for details of any pod.
 
     Args:
         namespace: Kubernetes namespace to query. If None, lists pods across all namespaces.
     """
     try:
         v1 = client.CoreV1Api()
-        if namespace is not None:
+        if not _all_namespaces(namespace):
             response = v1.list_namespaced_pod(namespace)
         else:
             response = v1.list_pod_for_all_namespaces()
 
-        def _pod_priority(pod):
-            # unhealthy phases first, then by restart count descending
-            phase = pod.status.phase or ""
-            healthy = phase in ("Running", "Succeeded")
-            restarts = sum(cs.restart_count for cs in (pod.status.container_statuses or []))
-            return (healthy, -restarts)
-
-        sorted_pods = sorted(response.items, key=_pod_priority)
+        notable, quiet = [], []
+        for pod in response.items:
+            (quiet if _is_healthy(pod) and not _restarts(pod) else notable).append(pod)
+        notable.sort(key=lambda pod: (_is_healthy(pod), -_restarts(pod)))
 
         items = []
-        for pod in sorted_pods[:_MAX_ITEMS]:
-            restart_count = sum(
-                cs.restart_count for cs in (pod.status.container_statuses or [])
-            )
+        for pod in notable[:_MAX_ITEMS]:
             items.append(
                 {
                     "name": pod.metadata.name,
                     "namespace": pod.metadata.namespace,
                     "phase": pod.status.phase,
-                    "restart_count": restart_count,
+                    "restart_count": _restarts(pod),
                     "conditions": [
                         {"type": c.type, "status": c.status, "reason": c.reason}
                         for c in (pod.status.conditions or [])
+                        if c.status != "True" or c.reason
                     ],
                     "container_statuses": [
                         {
                             "name": cs.name,
                             "ready": cs.ready,
                             "restart_count": cs.restart_count,
-                            "state": str(cs.state),
+                            "state": _container_state(cs.state),
                         }
                         for cs in (pod.status.container_statuses or [])
                     ],
                 }
             )
-        total = len(response.items)
-        result = ToolResult(ok=True, items=items, error=None)
-        if total > _MAX_ITEMS:
-            result["error"] = f"showing {_MAX_ITEMS} of {total} pods (prioritised unhealthy and high-restart)"
-        return result
+
+        healthy: dict[str, list[str]] = {}
+        for pod in quiet[:_MAX_HEALTHY_NAMES]:
+            healthy.setdefault(pod.metadata.namespace, []).append(pod.metadata.name)
+
+        notes = []
+        if len(notable) > _MAX_ITEMS:
+            notes.append(
+                f"showing {_MAX_ITEMS} of {len(notable)} unhealthy or restarted pods"
+            )
+        if len(quiet) > _MAX_HEALTHY_NAMES:
+            notes.append(f"naming {_MAX_HEALTHY_NAMES} of {len(quiet)} healthy pods")
+        return ToolResult(
+            ok=True, items=items, healthy=healthy, error="; ".join(notes) or None
+        )
     except Exception as e:
         return ToolResult(ok=False, items=[], error=str(e))
 
@@ -102,46 +138,59 @@ def list_nodes() -> dict:
 
 @tool
 def list_events(namespace: str | None = None) -> dict:
-    """List recent Kubernetes events, with warnings listed first.
+    """List recent Kubernetes events, warnings first, then newest first.
+
+    Events with the same type, reason and message are merged into one item: `count` is
+    their total and `objects` names the affected resources as namespace/kind/name.
 
     Args:
         namespace: Kubernetes namespace to query. If None, lists events across all namespaces.
     """
     try:
         v1 = client.CoreV1Api()
-        if namespace is not None:
+        if not _all_namespaces(namespace):
             response = v1.list_namespaced_event(namespace)
         else:
             response = v1.list_event_for_all_namespaces()
 
-        sorted_events = sorted(
-            response.items,
-            key=lambda e: e.type or "",
-            reverse=True,  # "Warning" sorts before "Normal"
-        )
-
-        items = []
-        for event in sorted_events[:_MAX_ITEMS]:
-            items.append(
+        groups: dict[tuple, dict] = {}
+        for event in response.items:
+            group = groups.setdefault(
+                (event.type, event.reason, event.message),
                 {
-                    "namespace": event.metadata.namespace,
-                    "name": event.metadata.name,
                     "type": event.type,
                     "reason": event.reason,
                     "message": event.message,
-                    "involved_object": {
-                        "kind": event.involved_object.kind,
-                        "name": event.involved_object.name,
-                        "namespace": event.involved_object.namespace,
-                    },
-                    "count": event.count,
-                    "last_timestamp": str(event.last_timestamp),
-                }
+                    "count": 0,
+                    "last_timestamp": "",
+                    "objects": [],
+                },
             )
-        total = len(sorted_events)
+            group["count"] += event.count or 1
+            group["last_timestamp"] = max(
+                group["last_timestamp"],
+                str(event.last_timestamp or event.event_time or ""),
+            )
+            obj = event.involved_object
+            name = f"{obj.namespace or event.metadata.namespace}/{obj.kind}/{obj.name}"
+            if name not in group["objects"]:
+                group["objects"].append(name)
+
+        # Two stable sorts: newest first, then "Warning" before "Normal".
+        ordered = sorted(groups.values(), key=lambda g: g["last_timestamp"], reverse=True)
+        ordered.sort(key=lambda g: g["type"] or "", reverse=True)
+
+        items = ordered[:_MAX_ITEMS]
+        for item in items:
+            extra = len(item["objects"]) - _MAX_EVENT_OBJECTS
+            if extra > 0:
+                item["more_objects"] = extra
+                item["objects"] = item["objects"][:_MAX_EVENT_OBJECTS]
         result = ToolResult(ok=True, items=items, error=None)
-        if total > _MAX_ITEMS:
-            result["error"] = f"showing {_MAX_ITEMS} of {total} events (warnings first)"
+        if len(ordered) > _MAX_ITEMS:
+            result["error"] = (
+                f"showing {_MAX_ITEMS} of {len(ordered)} distinct events (warnings first)"
+            )
         return result
     except Exception as e:
         return ToolResult(ok=False, items=[], error=str(e))
@@ -156,7 +205,7 @@ def list_deployments(namespace: str | None = None) -> dict:
     """
     try:
         apps_v1 = client.AppsV1Api()
-        if namespace is not None:
+        if not _all_namespaces(namespace):
             response = apps_v1.list_namespaced_deployment(namespace)
         else:
             response = apps_v1.list_deployment_for_all_namespaces()

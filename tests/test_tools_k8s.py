@@ -1,4 +1,8 @@
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
+
+import pytest
+from kubernetes import client as k8s
 
 
 # --- Helpers ---
@@ -73,7 +77,7 @@ def test_list_pods_specific_namespace(mock_api_cls):
     result = list_pods.invoke({"namespace": "default"})
 
     assert result["ok"] is True
-    assert len(result["items"]) == 1
+    assert result["healthy"] == {"default": ["worker-1"]}
     mock_api.list_namespaced_pod.assert_called_once_with("default")
 
 
@@ -90,6 +94,90 @@ def test_list_pods_api_error_returns_error_result(mock_api_cls):
     assert result["ok"] is False
     assert result["items"] == []
     assert "connection refused" in result["error"]
+
+
+def _real_pod(name, state=None, ready=True, restarts=0, phase="Running", conditions=()):
+    status = k8s.V1ContainerStatus(
+        name="main", ready=ready, restart_count=restarts, image="i", image_id="i",
+        state=state or k8s.V1ContainerState(running=k8s.V1ContainerStateRunning()),
+    )
+    return k8s.V1Pod(
+        metadata=k8s.V1ObjectMeta(name=name, namespace="demo"),
+        status=k8s.V1PodStatus(
+            phase=phase, container_statuses=[status], conditions=list(conditions)
+        ),
+    )
+
+
+@patch("app.tools_k8s.client.CoreV1Api")
+def test_list_pods_gives_healthy_pods_by_name_only(mock_api_cls):
+    from app.tools_k8s import list_pods
+
+    mock_api_cls.return_value.list_pod_for_all_namespaces.return_value.items = [
+        _real_pod("web"),
+        _real_pod("job", phase="Succeeded", ready=False),
+        _real_pod("flaky", restarts=2),
+    ]
+
+    result = list_pods.invoke({"namespace": None})
+
+    assert result["healthy"] == {"demo": ["web", "job"]}
+    assert [i["name"] for i in result["items"]] == ["flaky"]
+
+
+@patch("app.tools_k8s.client.CoreV1Api")
+def test_list_pods_details_only_what_is_wrong(mock_api_cls):
+    from app.tools_k8s import list_pods
+
+    waiting = k8s.V1ContainerState(
+        waiting=k8s.V1ContainerStateWaiting(reason="CrashLoopBackOff", message="back-off")
+    )
+    conditions = [
+        k8s.V1PodCondition(type="PodScheduled", status="True"),
+        k8s.V1PodCondition(type="Ready", status="False", reason="ContainersNotReady"),
+    ]
+    mock_api_cls.return_value.list_pod_for_all_namespaces.return_value.items = [
+        _real_pod("api", state=waiting, ready=False, restarts=9, conditions=conditions)
+    ]
+
+    item = list_pods.invoke({"namespace": None})["items"][0]
+
+    assert item["conditions"] == [
+        {"type": "Ready", "status": "False", "reason": "ContainersNotReady"}
+    ]
+    assert item["container_statuses"][0]["state"] == {
+        "waiting": {"reason": "CrashLoopBackOff", "message": "back-off"}
+    }
+
+
+@patch("app.tools_k8s.client.CoreV1Api")
+def test_list_pods_never_cuts_an_unready_pod_for_restarted_ones(mock_api_cls):
+    from app.tools_k8s import list_pods
+
+    mock_api_cls.return_value.list_pod_for_all_namespaces.return_value.items = [
+        *[_real_pod(f"restarted-{n}", restarts=5) for n in range(60)],
+        _real_pod("unready", ready=False),
+    ]
+
+    result = list_pods.invoke({"namespace": None})
+
+    assert result["items"][0]["name"] == "unready"
+    assert len(result["items"]) == 50
+    assert "50 of 61" in result["error"]
+
+
+@patch("app.tools_k8s.client.CoreV1Api")
+def test_list_pods_caps_healthy_names(mock_api_cls):
+    from app.tools_k8s import list_pods
+
+    mock_api_cls.return_value.list_pod_for_all_namespaces.return_value.items = [
+        _real_pod(f"web-{n}") for n in range(250)
+    ]
+
+    result = list_pods.invoke({"namespace": None})
+
+    assert len(result["healthy"]["demo"]) == 200
+    assert "200 of 250 healthy" in result["error"]
 
 
 # --- list_nodes ---
@@ -149,6 +237,7 @@ def _make_event(name, namespace, type_, reason, message, obj_name="my-pod"):
     event.involved_object.namespace = namespace
     event.count = 3
     event.last_timestamp = None
+    event.event_time = None
     return event
 
 
@@ -170,6 +259,60 @@ def test_list_events_all_namespaces_warnings_first(mock_api_cls):
     # Warnings should appear first
     assert result["items"][0]["type"] == "Warning"
     assert result["error"] is None
+
+
+@patch("app.tools_k8s.client.CoreV1Api")
+def test_list_events_groups_repeats(mock_api_cls):
+    from app.tools_k8s import list_events
+
+    events = [
+        _make_event(f"ev-{n}", "demo", "Warning", "DNS", "too many nameservers", f"pod-{n}")
+        for n in range(12)
+    ]
+    events[4].last_timestamp = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    events[7].last_timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    mock_api_cls.return_value.list_event_for_all_namespaces.return_value.items = events
+
+    items = list_events.invoke({"namespace": None})["items"]
+
+    assert len(items) == 1
+    assert items[0]["count"] == 36
+    assert items[0]["last_timestamp"] == "2026-01-02 00:00:00+00:00"
+    assert items[0]["objects"][0] == "demo/Pod/pod-0"
+    assert len(items[0]["objects"]) == 10
+    assert items[0]["more_objects"] == 2
+
+
+@patch("app.tools_k8s.client.CoreV1Api")
+def test_list_events_shows_newest_first_within_a_type(mock_api_cls):
+    from app.tools_k8s import list_events
+
+    old, new, undated = (
+        _make_event(n, "demo", "Warning", "BackOff", n) for n in ("old", "new", "undated")
+    )
+    old.last_timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    new.last_timestamp = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    mock_api_cls.return_value.list_event_for_all_namespaces.return_value.items = [
+        undated, old, new,
+    ]
+
+    items = list_events.invoke({"namespace": None})["items"]
+
+    assert [i["message"] for i in items] == ["new", "old", "undated"]
+
+
+@patch("app.tools_k8s.client.CoreV1Api")
+def test_list_events_uses_event_time_without_last_timestamp(mock_api_cls):
+    """The scheduler's events set only event_time."""
+    from app.tools_k8s import list_events
+
+    event = _make_event("ev", "demo", "Warning", "FailedScheduling", "no nodes")
+    event.event_time = datetime(2026, 1, 3, tzinfo=timezone.utc)
+    mock_api_cls.return_value.list_event_for_all_namespaces.return_value.items = [event]
+
+    items = list_events.invoke({"namespace": None})["items"]
+
+    assert items[0]["last_timestamp"] == "2026-01-03 00:00:00+00:00"
 
 
 @patch("app.tools_k8s.client.CoreV1Api")
@@ -350,3 +493,26 @@ def test_get_deployment_not_found_returns_error(mock_api_cls):
 
     assert result["ok"] is False
     assert "not found" in result["error"]
+
+
+# --- namespace argument ---
+
+@pytest.mark.parametrize(
+    "tool_name, api, method",
+    [
+        ("list_pods", "CoreV1Api", "list_pod_for_all_namespaces"),
+        ("list_events", "CoreV1Api", "list_event_for_all_namespaces"),
+        ("list_deployments", "AppsV1Api", "list_deployment_for_all_namespaces"),
+    ],
+)
+@pytest.mark.parametrize("namespace", ["None", ""])
+def test_text_none_means_all_namespaces(tool_name, api, method, namespace):
+    """The model sometimes sends "None" as text, which would match no namespace."""
+    from app import tools_k8s
+
+    with patch(f"app.tools_k8s.client.{api}") as api_cls:
+        call = getattr(api_cls.return_value, method)
+        call.return_value.items = []
+        getattr(tools_k8s, tool_name).invoke({"namespace": namespace})
+
+    call.assert_called_once()
