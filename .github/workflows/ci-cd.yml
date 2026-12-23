@@ -120,4 +120,14 @@ jobs:
             for service in $services; do
               systemctl is-active --quiet "$service" || { echo "$service is not active" >&2; exit 1; }
             done
+            # An active unit only means compose is running, so wait for LangFuse itself.
+            # It answers only once every container it depends on is healthy, which also
+            # makes it safe to delete the images this deploy replaced.
+            langfuse_ok=0
+            for attempt in $(seq 1 30); do
+              if curl -fsS -m 5 http://127.0.0.1:3000/api/public/health; then langfuse_ok=1; break; fi
+              sleep 10
+            done
+            [ "$langfuse_ok" = "1" ] || { echo "LangFuse did not become healthy" >&2; exit 1; }
+            docker image prune --all --force
           '

@@ -1,6 +1,8 @@
+# Images are pinned so a deploy never upgrades them or fills the disk with new
+# copies. To upgrade, change one version at a time.
 services:
   langfuse-worker:
-    image: docker.io/langfuse/langfuse-worker:3
+    image: docker.io/langfuse/langfuse-worker:3.227.1
     restart: always
     depends_on:
       langfuse-db:
@@ -14,7 +16,7 @@ services:
     env_file: ${LANGFUSE_ENV_FILE:-.env.langfuse}
 
   langfuse-web:
-    image: docker.io/langfuse/langfuse:3
+    image: docker.io/langfuse/langfuse:3.227.1
     restart: always
     ports:
       - "127.0.0.1:3000:3000"
@@ -30,7 +32,7 @@ services:
     env_file: ${LANGFUSE_ENV_FILE:-.env.langfuse}
 
   langfuse-db:
-    image: postgres:15-alpine
+    image: postgres:15.20-alpine
     env_file: ${LANGFUSE_ENV_FILE:-.env.langfuse}
     volumes:
       - langfuse_db_data:/var/lib/postgresql/data
@@ -62,7 +64,8 @@ services:
       start_period: 1s
 
   minio:
-    image: cgr.dev/chainguard/minio
+    # No version tags are published for free, so pin the digest.
+    image: cgr.dev/chainguard/minio@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7
     env_file: ${LANGFUSE_ENV_FILE:-.env.langfuse}
     restart: always
     entrypoint: sh
@@ -80,7 +83,7 @@ services:
       start_period: 1s
 
   redis:
-    image: docker.io/redis:7
+    image: docker.io/redis:7.4.12
     env_file: ${LANGFUSE_ENV_FILE:-.env.langfuse}
     restart: always
     command:
