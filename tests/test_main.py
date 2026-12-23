@@ -2,6 +2,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.history import TokenBudgetExceeded
 from app.main import main
 
 
@@ -42,3 +43,15 @@ def test_main_exits_on_agent_init_error(mock_build, capsys):
     assert exc.value.code == 1
     captured = capsys.readouterr()
     assert "no kubeconfig found" in captured.out
+
+
+@patch("app.main.build_agent")
+def test_main_reports_token_budget_without_traceback(mock_build, capsys):
+    mock_build.return_value.invoke.side_effect = TokenBudgetExceeded("Stopped.")
+
+    with patch("sys.argv", ["app.main", "What is broken?"]):
+        with pytest.raises(SystemExit) as exc:
+            main()
+
+    assert exc.value.code == 1
+    assert "Stopped." in capsys.readouterr().out

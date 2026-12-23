@@ -10,6 +10,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
+    CommandHandler,
     ContextTypes,
     MessageHandler,
     filters,
@@ -17,6 +18,7 @@ from telegram.ext import (
 
 from app.approvals import ApprovalError, ApprovalStore
 from app.graph import build_agent
+from app.history import TokenBudgetExceeded
 from app.observability import make_callbacks, setup_logging
 
 logger = logging.getLogger(__name__)
@@ -95,6 +97,39 @@ def invoke_with_history_recovery(agent, message: HumanMessage, config: dict, thr
         return agent.invoke({"messages": [message]}, config=config)
 
 
+def _busy_message(thread_id: str, approval_store: ApprovalStore | None) -> str | None:
+    """Explain why this thread cannot accept a message right now, if it cannot."""
+    if approval_store is not None and approval_store.has_pending(thread_id):
+        return "⚠️ A mutation is awaiting approval. Use its Approve or Reject button first."
+
+    active_invocation = _active_invocations.get(thread_id)
+    if active_invocation is not None and not active_invocation.done():
+        return "⏳ The previous investigation is still finishing. Please try again shortly."
+    return None
+
+
+async def handle_new(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    agent,
+    allowed_chat_ids: frozenset[int],
+    approval_store: ApprovalStore | None = None,
+) -> None:
+    """Delete this chat's saved conversation so the next question starts fresh."""
+    chat_id = update.effective_chat.id
+    if chat_id not in allowed_chat_ids:
+        logger.warning("Rejected /new from chat_id=%s", chat_id)
+        return
+
+    thread_id = str(chat_id)
+    if busy := _busy_message(thread_id, approval_store):
+        await update.message.reply_text(busy)
+        return
+
+    await asyncio.to_thread(agent.checkpointer.delete_thread, thread_id)
+    await update.message.reply_text("🆕 Started a new conversation.")
+
+
 async def handle_message(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -108,17 +143,8 @@ async def handle_message(
         return
 
     thread_id = str(chat_id)
-    if approval_store is not None and approval_store.has_pending(thread_id):
-        await update.message.reply_text(
-            "⚠️ A mutation is awaiting approval. Use its Approve or Reject button first."
-        )
-        return
-
-    active_invocation = _active_invocations.get(thread_id)
-    if active_invocation is not None and not active_invocation.done():
-        await update.message.reply_text(
-            "⏳ The previous investigation is still finishing. Please try again shortly."
-        )
+    if busy := _busy_message(thread_id, approval_store):
+        await update.message.reply_text(busy)
         return
     _active_invocations.pop(thread_id, None)
 
@@ -182,6 +208,9 @@ async def handle_message(
     except asyncio.TimeoutError:
         timed_out = True
         answer = f"Investigation timed out after {AGENT_TIMEOUT} seconds."
+    except TokenBudgetExceeded as e:
+        logger.warning("Token budget exceeded for chat_id=%s", chat_id)
+        answer = extract_answer(str(e))
     except Exception as e:
         logger.exception("Agent error for chat_id=%s", chat_id)
         answer = f"Error: {e}"
@@ -280,6 +309,9 @@ async def handle_approval(
     except asyncio.TimeoutError:
         timed_out = True
         answer = f"Mutation handling timed out after {AGENT_TIMEOUT} seconds."
+    except TokenBudgetExceeded as exc:
+        logger.warning("Token budget exceeded for chat_id=%s", chat_id)
+        answer = extract_answer(str(exc))
     except Exception as exc:
         logger.exception("Mutation approval error for chat_id=%s", chat_id)
         answer = f"Error: {exc}"
@@ -327,11 +359,15 @@ def main() -> None:
     async def _handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await handle_message(update, context, agent, allowed_chat_ids, approval_store)
 
+    async def _new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await handle_new(update, context, agent, allowed_chat_ids, approval_store)
+
     async def _approval_handler(
         update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
         await handle_approval(update, context, agent, allowed_chat_ids, approval_store)
 
+    app.add_handler(CommandHandler("new", _new_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _handler))
     app.add_handler(
         CallbackQueryHandler(_approval_handler, pattern=APPROVAL_CALLBACK_PATTERN)
