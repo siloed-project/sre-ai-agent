@@ -206,19 +206,19 @@ curl -fsS -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" -H "Content-Type: appli
   "pricingTiers": [
     {
       "name": "Standard", "isDefault": true, "priority": 0, "conditions": [],
-      "prices": {"input": 1e-7, "output": 5e-7}
+      "prices": {"input": 1e-7, "output": 5e-7, "cache_read_input_tokens": 1e-8, "cache_creation_input_tokens": 1.25e-7}
     },
     {
       "name": "Over 100K", "isDefault": false, "priority": 1,
-      "conditions": [{"usageDetailPattern": "^input$", "operator": "gt", "value": 100000, "caseSensitive": false}],
-      "prices": {"input": 5e-7, "output": 2.5e-6}
+      "conditions": [{"usageDetailPattern": "^(input|cache_read_input_tokens|cache_creation_input_tokens)$", "operator": "gt", "value": 100000, "caseSensitive": false}],
+      "prices": {"input": 5e-7, "output": 2.5e-6, "cache_read_input_tokens": 5e-8, "cache_creation_input_tokens": 6.25e-7}
     }
   ]
 }
 JSON
 ```
 
-It applies to new traces only. If you turn on prompt caching, add prices for cached tokens as well.
+It applies to new traces only. LangFuse also reports cache writes as `cache_creation_ephemeral_5m_input_tokens`. Leave that one without a price, or they are charged twice.
 
 ### Expose the dashboard on a VPS (optional)
 

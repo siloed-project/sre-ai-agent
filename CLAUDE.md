@@ -127,7 +127,9 @@ This is an **SRE Q&A agent with explicit mutation approval** built on LangChain 
 
 **Approval-gated mutation tools:** `restart_deployment`, `scale_deployment`, `delete_pod`. Each uses a LangGraph interrupt; Telegram persists a single-use, five-minute approval and resumes the same graph thread only after the original requester presses Approve or Reject.
 
-**Result capping:** All list tools cap at `_MAX_ITEMS = 50`, sorting unhealthy/unavailable resources first to prioritize signal within the LLM context window.
+**Compact results:** Tool results are resent with every later call in a question, so they carry only what helps a diagnosis. `list_pods` details unhealthy or restarted pods (at most `_MAX_ITEMS = 50`, worst first) and names the rest under `healthy` (at most 200). `list_events` merges events with the same type, reason and message. Anything cut off is reported in `error`.
+
+**Prompt caching:** `build_agent()` sets a top-level `cache_control`, so each call in a question reads the previous call's prompt from the cache. This needs a stable prefix: don't put timestamps or other changing values in the system prompt or tool definitions.
 
 **Conversation memory:** The Telegram bot uses a `SqliteSaver` checkpointer (from `langgraph-checkpoint-sqlite`) keyed by `str(chat_id)` — each Telegram chat has its own persistent thread that survives bot restarts. The CLI is stateless; each invocation is independent. The SQLite file lives at `MEMORY_DB_PATH` (default `/var/lib/sre-agent/memory.db`), outside the git working directory so it survives `git reset --hard` deploys.
 
